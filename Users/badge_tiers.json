@@ -1,0 +1,7 @@
+{
+  "default": { "id": "bage", "color": "#FFFFFF" },
+  "paid":    { "id": "bage", "color": "#55FF55" },
+  "media":   { "id": "bage", "color": "#FF55FF" },
+  "staff":   { "id": "bage", "color": "#55FFFF" },
+  "founder": { "id": "bage", "color": "#FFAA00" }
+}
