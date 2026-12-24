@@ -1,6 +1,9 @@
 //! Serves textures over HTTP and player appearances over WebSockets.
 
-use crate::player_data::{Appearance, PlayerData};
+use crate::{
+    config::{Config, WebSocketConfig},
+    player_data::{Appearance, PlayerData},
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -22,13 +25,8 @@ use tokio::{
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
-// Connection, packet, and timing limits for WebSocket sessions.
-const MAX_CONNECTIONS: usize = 6_000;
+// Fixed transport limits keep requests and socket writes bounded.
 const MAX_PACKET_BYTES: usize = 8 * 1024;
-const MAX_QUERY_PLAYERS: usize = 128;
-const QUERY_INTERVAL: Duration = Duration::from_millis(500);
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Shared appearance data, presence counts, and connection slots.
@@ -36,6 +34,7 @@ struct Server {
     data: Arc<PlayerData>,
     online: DashMap<Uuid, usize>,
     connections: Arc<Semaphore>,
+    websocket: WebSocketConfig,
 }
 
 // JSON messages accepted from clients.
@@ -89,7 +88,13 @@ impl Drop for Presence<'_> {
     }
 }
 
-pub fn router(data: Arc<PlayerData>) -> Router {
+pub fn router(data: Arc<PlayerData>, config: Config) -> Router {
+    let cache_control = if config.assets.cache_seconds == 0 {
+        HeaderValue::from_static("no-cache")
+    } else {
+        HeaderValue::from_str(&format!("public, max-age={}", config.assets.cache_seconds))
+            .expect("numeric cache duration produces a valid header")
+    };
     // Serve the badge URL from the existing Bages directory.
     let assets = Router::new()
         .nest_service(
@@ -97,12 +102,13 @@ pub fn router(data: Arc<PlayerData>) -> Router {
             ServeDir::new("assets/Bages").append_index_html_on_directories(false),
         )
         .fallback_service(ServeDir::new("assets").append_index_html_on_directories(false))
-        .layer(middleware::from_fn(cache_asset));
+        .layer(middleware::from_fn_with_state(cache_control, cache_asset));
     // Share one server state across all connections.
     let server = Arc::new(Server {
         data,
         online: DashMap::new(),
-        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        connections: Arc::new(Semaphore::new(config.server.max_connections)),
+        websocket: config.websocket,
     });
     Router::new()
         .route("/ws", get(upgrade))
@@ -110,17 +116,20 @@ pub fn router(data: Arc<PlayerData>) -> Router {
         .with_state(server)
 }
 
-// Let clients cache successful texture responses for an hour.
-async fn cache_asset(request: axum::extract::Request, next: Next) -> Response {
+// Apply the configured cache policy to successful texture responses.
+async fn cache_asset(
+    State(cache_control): State<HeaderValue>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
     let mut response = next.run(request).await;
     if matches!(
         response.status(),
         StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
     ) {
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=3600"),
-        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, cache_control);
     }
     response
 }
@@ -141,12 +150,28 @@ async fn upgrade(ws: WebSocketUpgrade, State(server): State<Arc<Server>>) -> Res
 }
 
 async fn handle_socket(mut socket: WebSocket, server: &Server) {
+    let settings = &server.websocket;
+    let hello_timeout = Duration::from_secs(settings.hello_timeout_seconds.into());
+    let idle_timeout = Duration::from_secs(settings.idle_timeout_seconds.into());
+    let query_interval = Duration::from_millis(settings.query_interval_ms.into());
+
     // Require a hello with a self-reported UUID before marking presence.
     let Ok(Some(Request::Hello { uuid })) =
-        timeout(HELLO_TIMEOUT, receive_hello(&mut socket)).await
+        timeout(hello_timeout, receive_hello(&mut socket)).await
     else {
         return;
     };
+    // Save a first-time profile before announcing that the player is online.
+    if !server.data.register(uuid).await {
+        send(
+            &mut socket,
+            Reply::Error {
+                code: "profile_save_failed",
+            },
+        )
+        .await;
+        return;
+    }
     let _presence = Presence::register(&server.online, uuid);
     if !send(&mut socket, Reply::Ready).await {
         return;
@@ -155,7 +180,7 @@ async fn handle_socket(mut socket: WebSocket, server: &Server) {
     let mut next_query = Instant::now();
     loop {
         // Close idle sockets and accept ping or pong as activity.
-        let Ok(Some(Ok(message))) = timeout(IDLE_TIMEOUT, socket.recv()).await else {
+        let Ok(Some(Ok(message))) = timeout(idle_timeout, socket.recv()).await else {
             break;
         };
         let text = match message {
@@ -176,10 +201,12 @@ async fn handle_socket(mut socket: WebSocket, server: &Server) {
             .await;
             break;
         }
-        next_query = now + QUERY_INTERVAL;
+        next_query = now + query_interval;
         // Return appearances for requested UUIDs with active sessions.
         let reply = match serde_json::from_str::<Request>(&text) {
-            Ok(Request::QueryPlayers { uuids }) if uuids.len() <= MAX_QUERY_PLAYERS => {
+            Ok(Request::QueryPlayers { uuids })
+                if uuids.len() <= settings.max_players_per_query =>
+            {
                 let players = uuids
                     .into_iter()
                     .filter(|uuid| server.online.contains_key(uuid))

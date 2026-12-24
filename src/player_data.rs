@@ -1,19 +1,29 @@
-//! Reads, validates, and resolves player appearances at startup.
+//! Resolves player appearances and saves first-time profiles.
 
+use dashmap::DashSet;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
-    path::Path,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+const PROFILE_FILE: &str = "equpieded.json";
+const STANDARD_TIER: &str = "standard";
+const REGISTRATION_BATCH: usize = 1024;
+const REGISTRATION_DELAY: Duration = Duration::from_millis(25);
 
 // Equipped items map each cosmetic folder to one ID.
 type Cosmetics = BTreeMap<String, String>;
 // Ownership groups each player's owned IDs by cosmetic folder.
 type Ownership = HashMap<Uuid, HashMap<String, Vec<String>>>;
 
-// Editable player entry from tiers.json.
+// Editable player entry from equpieded.json.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
@@ -44,14 +54,23 @@ pub struct Appearance {
 // In-memory profiles and the fallback for players without one.
 pub struct PlayerData {
     players: HashMap<Uuid, Appearance>,
-    default: Appearance,
+    standard: Appearance,
+    registered: Arc<DashSet<Uuid>>,
+    registrations: mpsc::Sender<Registration>,
+}
+
+// A first-time join waits for the profile file to be saved.
+struct Registration {
+    uuid: Uuid,
+    saved: oneshot::Sender<bool>,
 }
 
 impl PlayerData {
     pub fn load(directory: &Path) -> io::Result<Self> {
         // Read the tier definitions, profiles, and inventories at startup.
         let tiers: HashMap<String, Badge> = read_json(&directory.join("badge_tiers.json"))?;
-        let profiles: HashMap<Uuid, Profile> = read_json(&directory.join("tiers.json"))?;
+        let profile_path = directory.join(PROFILE_FILE);
+        let profiles: HashMap<Uuid, Profile> = read_json(&profile_path)?;
         let ownership: Ownership = read_json(&directory.join("ownership.json"))?;
 
         // Check badge IDs and colors before resolving profiles.
@@ -63,8 +82,8 @@ impl PlayerData {
             }
         }
         let fallback = tiers
-            .get("default")
-            .ok_or_else(|| invalid("Missing default tier"))?;
+            .get(STANDARD_TIER)
+            .ok_or_else(|| invalid("Missing standard tier"))?;
         let mut players = HashMap::with_capacity(profiles.len());
         for (uuid, profile) in profiles {
             // Use the tier's tint unless the player has a color override.
@@ -120,10 +139,17 @@ impl PlayerData {
             );
         }
 
-        // Only equipped appearances are needed once the ownership check is complete.
+        // Keep resolved appearances in memory and queue writes for first-time joins.
+        let registered = Arc::new(DashSet::new());
+        let (registrations, pending) = mpsc::channel(REGISTRATION_BATCH);
+        tokio::spawn(save_registrations(
+            profile_path,
+            registered.clone(),
+            pending,
+        ));
         Ok(Self {
             players,
-            default: Appearance {
+            standard: Appearance {
                 tier: default_tier(),
                 badge: Badge {
                     id: fallback.id.clone(),
@@ -131,17 +157,116 @@ impl PlayerData {
                 },
                 cosmetics: Cosmetics::new(),
             },
+            registered,
+            registrations,
         })
     }
 
-    // Return the default badge for UUIDs without a saved profile.
+    // New accounts share the standard appearance until profiles are reloaded.
     pub fn appearance(&self, uuid: &Uuid) -> &Appearance {
-        self.players.get(uuid).unwrap_or(&self.default)
+        self.players.get(uuid).unwrap_or(&self.standard)
+    }
+
+    // Returning players can skip the profile writer.
+    pub async fn register(&self, uuid: Uuid) -> bool {
+        if self.players.contains_key(&uuid) || self.registered.contains(&uuid) {
+            return true;
+        }
+        let (saved, result) = oneshot::channel();
+        self.registrations
+            .send(Registration { uuid, saved })
+            .await
+            .is_ok()
+            && result.await.unwrap_or(false)
     }
 }
 
 fn default_tier() -> String {
-    "default".into()
+    STANDARD_TIER.into()
+}
+
+// Batch first-time joins so a wave of new players shares one disk write.
+async fn save_registrations(
+    path: PathBuf,
+    registered: Arc<DashSet<Uuid>>,
+    mut pending: mpsc::Receiver<Registration>,
+) {
+    let mut batch = Vec::new();
+    while pending.recv_many(&mut batch, REGISTRATION_BATCH).await != 0 {
+        tokio::time::sleep(REGISTRATION_DELAY).await;
+        while batch.len() < REGISTRATION_BATCH {
+            let Ok(registration) = pending.try_recv() else {
+                break;
+            };
+            batch.push(registration);
+        }
+
+        let uuids: Vec<_> = batch
+            .iter()
+            .map(|registration| registration.uuid)
+            .filter(|uuid| !registered.contains(uuid))
+            .collect();
+        let saved = if uuids.is_empty() {
+            true
+        } else {
+            let destination = path.clone();
+            match tokio::task::spawn_blocking(move || add_profiles(&destination, &uuids)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(err)) => {
+                    eprintln!("Failed to save {}: {err}", path.display());
+                    false
+                }
+                Err(err) => {
+                    eprintln!("Profile writer failed: {err}");
+                    false
+                }
+            }
+        };
+        for registration in batch.drain(..) {
+            if saved {
+                registered.insert(registration.uuid);
+            }
+            let _ = registration.saved.send(saved);
+        }
+    }
+}
+
+// Preserve existing entries and replace the JSON only after its new copy is complete.
+fn add_profiles(path: &Path, uuids: &[Uuid]) -> io::Result<()> {
+    let mut profiles: BTreeMap<Uuid, serde_json::Value> = read_json(path)?;
+    let mut changed = false;
+    for uuid in uuids {
+        profiles.entry(*uuid).or_insert_with(|| {
+            changed = true;
+            serde_json::json!({ "tier": STANDARD_TIER })
+        });
+    }
+    if !changed {
+        return Ok(());
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), timestamp));
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let mut writer = BufWriter::new(file);
+    let result = (|| {
+        serde_json::to_writer_pretty(&mut writer, &profiles)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        writer.get_ref().sync_all()
+    })();
+    drop(writer);
+    let result = result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 // Read a data file and include its path in any error.
